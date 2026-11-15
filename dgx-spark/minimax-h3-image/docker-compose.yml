@@ -1,0 +1,54 @@
+services:
+  minimax-h3-image:
+    build: .
+    image: minimax-h3-image:local
+    container_name: minimax-h3-image
+    ports:
+      - "${MINIMAX_IMAGE_PORT:-8002}:8000"   # same host port as flux2-klein / qwen-image-2.1 (drop-in)
+    ipc: host
+    # This box shares one 128 GB unified pool with sglang/vLLM. When it runs
+    # out, the kernel's global OOM killer picks by oom_score_adj. A positive
+    # score makes the image server the first victim of its own appetite
+    # instead of taking the machine down with it (see qwen-image-2.1).
+    oom_score_adj: 500
+    environment:
+      IMAGE_MODEL_ID: ${IMAGE_MODEL_ID:-MiniMaxAI/MiniMax-H3-Image}
+      DIT_REPO: ${DIT_REPO:-BennyDaBall/MiniMax-H3-Image-ComfyUI-NVFP4}
+      DIT_FILE: ${DIT_FILE:-diffusion_models/MiniMax-H3-Image-ComfyUI-NVFP4.safetensors}
+      TEXT_ENCODER_REPO: ${TEXT_ENCODER_REPO:-Comfy-Org/MiniMax-H3-Image}
+      TEXT_ENCODER_FILE: ${TEXT_ENCODER_FILE:-text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors}
+      VAE_REPO: ${VAE_REPO:-Comfy-Org/MiniMax-H3-Image}
+      VAE_FILE: ${VAE_FILE:-vae/minimax_h3_image_vae_fp16.safetensors}
+      VERIFY_SHA256: ${VERIFY_SHA256:-1}
+      DEFAULT_SIZE: ${DEFAULT_SIZE:-2048x2048}
+      MIN_GENERATION_AREA: ${MIN_GENERATION_AREA:-4194304}
+      MAX_PIXELS: ${MAX_PIXELS:-20000000}
+      EDIT_TARGET_PIXELS: ${EDIT_TARGET_PIXELS:-4194304}
+      MAX_EDIT_LONG_EDGE: ${MAX_EDIT_LONG_EDGE:-4096}
+      MAX_EDIT_IMAGES: ${MAX_EDIT_IMAGES:-8}
+      COMFY_EXTRA_ARGS: ${COMFY_EXTRA_ARGS:---use-ck-attention}
+      FREE_AFTER_REQUEST: ${FREE_AFTER_REQUEST:-1}
+      GENERATION_TIMEOUT: ${GENERATION_TIMEOUT:-1800}
+      # Size-aware admission: wait for room, 503 only after ADMISSION_WAIT_SECONDS.
+      # Estimates, not measurements - see README.
+      ADMISSION_MB_PER_MP: ${ADMISSION_MB_PER_MP:-1200}
+      ADMISSION_BASE_MB: ${ADMISSION_BASE_MB:-3000}
+      ADMISSION_REF_MP: ${ADMISSION_REF_MP:-1.0}
+      ADMISSION_WAIT_SECONDS: ${ADMISSION_WAIT_SECONDS:-60}
+      PYTORCH_CUDA_ALLOC_CONF: ${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}
+      HF_TOKEN: ${HF_TOKEN:-}
+    volumes:
+      - hf-cache:/root/.cache/huggingface
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    # At most two restarts after a crash: an OOM-killed server that comes
+    # straight back reloads ~30 GB into a box that is already short of memory.
+    restart: on-failure:2
+
+volumes:
+  hf-cache:
