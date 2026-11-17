@@ -58,6 +58,8 @@ FORCE="${FORCE:-0}"
 PID_FILE=".vllm.pid"
 LOG_FILE=".vllm.log"
 WORK_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# helper: evicts model weights from the page cache (defined in lib/)
+source "${WORK_DIR}/../lib/evict-model-cache.sh"
 # Keep these on the Spark's local NVMe: the n-gram table (~27 GiB) is read
 # from disk on every decode step.
 HF_HOME="${HF_HOME_DIR:-${WORK_DIR}/.cache/huggingface}"
@@ -88,6 +90,10 @@ if docker ps -a --format '{{.Names}}' | grep -qx "${CONTAINER_NAME}"; then
   fi
   docker rm "${CONTAINER_NAME}" >/dev/null
 fi
+
+# free page cache from every deploy's weights first: it counts as used GPU
+# memory on unified memory, and the memory check below would see it as used
+evict_model_cache
 
 if [[ "${FORCE}" != "1" ]]; then
   read -r mem_total_kib mem_avail_kib < <(
@@ -232,6 +238,9 @@ until curl -fsS "${READY_URL}" >/dev/null 2>&1; do
   echo "  still starting..."
   sleep 10
 done
+
+# weights are in GPU memory now: drop this deploy's page cache copy
+evict_model_cache "${HF_HOME}"
 
 echo "vLLM is ready"
 grep -E "KV cache size|Maximum concurrency" "${LOG_FILE}" | tail -n 2 || true

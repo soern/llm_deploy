@@ -25,6 +25,8 @@ PORT="${QWEN_ASR_PORT:-8001}"
 PID_FILE=".${CONTAINER_NAME}.pid"
 LOG_FILE=".${CONTAINER_NAME}.log"
 WORK_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# page-cache eviction helper (defines evict_model_cache)
+source "${WORK_DIR}/../lib/evict-model-cache.sh"
 HF_HOME="${HF_HOME_HOST:-${WORK_DIR}/.cache/huggingface}"
 READY_URL="http://127.0.0.1:${PORT}/health"
 
@@ -93,6 +95,9 @@ cat >"${LOG_FILE}" <<LOG
 [$(date -Is)] launching ${CONTAINER_NAME} container
 LOG
 
+# free page cache from every deploy's weights: it counts as used GPU memory on unified memory
+evict_model_cache
+
 docker run -d \
   --name "${CONTAINER_NAME}" \
   --network host \
@@ -140,6 +145,9 @@ until curl -fsS "${READY_URL}" >/dev/null 2>&1; do
   echo "  still starting..."
   sleep 10
 done
+
+# server is up: drop this deploy's weight files from the page cache
+evict_model_cache "${HF_HOME}"
 
 echo "${CONTAINER_NAME} is ready"
 echo "OpenAI-shaped base URL: http://${HOST}:${PORT}/v1"

@@ -19,6 +19,8 @@ PORT="${MOSS_IMAGE_PORT:-8002}"
 PID_FILE=".moss-image.pid"
 LOG_FILE=".moss-image.log"
 WORK_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# page-cache eviction helper (defines evict_model_cache)
+source "${WORK_DIR}/../lib/evict-model-cache.sh"
 HF_HOME="${WORK_DIR}/.cache/huggingface"
 READY_URL="http://127.0.0.1:${PORT}/health"
 
@@ -78,6 +80,9 @@ echo "DiT bf16, VAE fp32, text encoder: ${TEXT_ENCODER_QUANT}; steps ${NUM_INFER
 echo "Listening on ${HOST}:${PORT}, writing progress to ${LOG_FILE}"
 
 echo "[$(date -Is)] launching moss-image container" >"${LOG_FILE}"
+
+# free page cache from every deploy's weights: it counts as used GPU memory on unified memory
+evict_model_cache
 
 docker run -d \
   --name "${CONTAINER_NAME}" \
@@ -141,6 +146,9 @@ until curl -fsS "${READY_URL}" >/dev/null 2>&1; do
   echo "  still starting..."
   sleep 10
 done
+
+# server is up: drop this deploy's weight files from the page cache
+evict_model_cache "${HF_HOME}"
 
 echo "moss-image is ready"
 echo "OpenAI-shaped base URL: http://${HOST}:${PORT}/v1"

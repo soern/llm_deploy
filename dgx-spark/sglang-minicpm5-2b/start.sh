@@ -79,6 +79,8 @@ GPU_DOCKER_ARG="${GPU_DOCKER_ARG:---gpus all}"
 PID_FILE=".sglang.pid"
 LOG_FILE=".sglang.log"
 WORK_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shared helper: evict_model_cache (frees model weights' page cache)
+source "${WORK_DIR}/../lib/evict-model-cache.sh"
 HF_HOME="${WORK_DIR}/.cache/huggingface"
 CACHE_DIR="${WORK_DIR}/.cache/sglang-runtime"
 READY_URL="http://127.0.0.1:${PORT}/health"
@@ -144,6 +146,8 @@ cat >"${LOG_FILE}" <<EOF
 [$(date -Is)] launching SGLang container (MiniCPM5-2B, native BF16)
 EOF
 
+# free page cache from every deploy's weights: it counts as used GPU memory on unified memory
+evict_model_cache
 docker run -d \
   --name "${CONTAINER_NAME}" \
   ${GPU_DOCKER_ARG} \
@@ -185,5 +189,7 @@ until curl -fsS "${READY_URL}" >/dev/null 2>&1; do
   sleep 5
 done
 
+# weights loaded, server up: drop this deploy's page cache
+evict_model_cache "${HF_HOME}"
 echo "SGLang is ready"
 echo "OpenAI base URL: http://${HOST}:${PORT}/v1"

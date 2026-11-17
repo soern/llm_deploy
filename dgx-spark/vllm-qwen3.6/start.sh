@@ -24,6 +24,8 @@ PORT="8000"
 PID_FILE=".vllm.pid"
 LOG_FILE=".vllm.log"
 WORK_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# helper: evicts model weights from the page cache (defined in lib/)
+source "${WORK_DIR}/../lib/evict-model-cache.sh"
 HF_HOME="${WORK_DIR}/.cache/huggingface"
 TRITON_CACHE_DIR="${WORK_DIR}/.cache/triton"
 READY_URL="http://127.0.0.1:${PORT}/v1/models"
@@ -63,6 +65,9 @@ echo "Writing progress to ${LOG_FILE}"
 cat >"${LOG_FILE}" <<EOF
 [$(date -Is)] launching vLLM container (DFlash)
 EOF
+
+# free page cache from every deploy's weights: it counts as used GPU memory on unified memory
+evict_model_cache
 
 docker run -d \
   --name "${CONTAINER_NAME}" \
@@ -134,6 +139,9 @@ until curl -fsS "${READY_URL}" >/dev/null 2>&1; do
   echo "  still starting..."
   sleep 5
 done
+
+# weights are in GPU memory now: drop this deploy's page cache copy
+evict_model_cache "${HF_HOME}"
 
 echo "vLLM is ready"
 echo "OpenAI base URL: http://${HOST}:${PORT}/v1"

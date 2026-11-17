@@ -68,6 +68,8 @@ MAX_RECOVERIES_PER_HOUR="${MAX_RECOVERIES_PER_HOUR:-3}"
 NOTIFY_CMD="${NOTIFY_CMD-}"
 
 WORK_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shared helper: evict_model_cache (frees model weights' page cache)
+source "${WORK_DIR}/../lib/evict-model-cache.sh"
 # name -> epoch seconds when the watchdog stopped it
 STATE_FILE="${STATE_FILE:-${WORK_DIR}/.watchdog-yielded}"
 
@@ -184,6 +186,9 @@ recover() {
   fi
   recoveries+=("$(date +%s)")
   notify "starting SGLang (${reason}); MemAvailable $(available_mb) MB"
+  # docker start skips start.sh's eviction; SGLang sizes its memory pool from
+  # CUDA free memory right at startup, which counts page cache as used
+  evict_model_cache
   docker start "${CONTAINER_NAME}" >/dev/null 2>&1 || log "docker start ${CONTAINER_NAME} failed"
   fails=0
   healthy_since_start=0
@@ -202,6 +207,7 @@ restore_yielded() {
     (( now - stopped_at >= RESTORE_DELAY )) || continue
     (( $(available_mb) >= RESTORE_MIN_AVAILABLE_MB )) || return 0
     notify "starting ${name} again (stopped by the watchdog; MemAvailable $(available_mb) MB)"
+    evict_model_cache
     docker start "${name}" >/dev/null 2>&1 || log "docker start ${name} failed"
     forget_yield "${name}"
     return 0  # one per check, so its memory shows up before the next

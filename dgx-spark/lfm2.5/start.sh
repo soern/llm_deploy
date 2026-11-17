@@ -74,6 +74,8 @@ GPU_DOCKER_ARG="${GPU_DOCKER_ARG:---gpus all}"
 PID_FILE=".sglang.pid"
 LOG_FILE=".sglang.log"
 WORK_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shared helper: evict_model_cache (frees model weights' page cache)
+source "${WORK_DIR}/../lib/evict-model-cache.sh"
 HF_HOME="${WORK_DIR}/.cache/huggingface"
 CACHE_DIR="${WORK_DIR}/.cache/sglang-runtime"
 READY_URL="http://127.0.0.1:${PORT}/health"
@@ -145,6 +147,8 @@ cat >"${LOG_FILE}" <<EOF
 [$(date -Is)] launching SGLang container (LiquidAI/LFM2.5-2.6B, dense hybrid)
 EOF
 
+# free page cache from every deploy's weights: it counts as used GPU memory on unified memory
+evict_model_cache
 # SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN: the checkpoint declares a
 # 131072 context, but SGLang derives a 128000 cap and otherwise refuses to
 # boot with a ValueError. 131k is the model's native context, so allow it.
@@ -192,5 +196,7 @@ until curl -fsS "${READY_URL}" >/dev/null 2>&1; do
   sleep 5
 done
 
+# weights loaded, server up: drop this deploy's page cache
+evict_model_cache "${HF_HOME}"
 echo "SGLang is ready"
 echo "OpenAI base URL: http://${HOST}:${PORT}/v1"

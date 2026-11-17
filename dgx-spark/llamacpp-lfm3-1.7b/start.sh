@@ -45,6 +45,8 @@ GPU_DOCKER_ARG="${GPU_DOCKER_ARG:---gpus all}"
 PID_FILE=".llama.pid"
 LOG_FILE=".llama.log"
 WORK_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shared helper: evict_model_cache (frees model weights' page cache)
+source "${WORK_DIR}/../lib/evict-model-cache.sh"
 MODELS_DIR="${WORK_DIR}/.models"
 MODEL_PATH="${MODELS_DIR}/${MODEL_FILE}"
 MODEL_URL="https://huggingface.co/${MODEL_REPO}/resolve/main/${MODEL_FILE}"
@@ -100,6 +102,8 @@ cat >"${LOG_FILE}" <<LOGEOF
 [$(date -Is)] launching llama-server container (DGX Spark, ${MODEL_FILE})
 LOGEOF
 
+# free page cache from every deploy's weights: it counts as used GPU memory on unified memory
+evict_model_cache
 # --jinja: use the GGUF's own chat template, required for OpenAI tool calls.
 # -ngl 999: offload every layer to the GPU.
 docker run -d \
@@ -161,6 +165,8 @@ else
   echo "Check 'docker logs ${CONTAINER_NAME} | grep -i cuda' and README.md Troubleshooting."
 fi
 
+# weights loaded, server up: drop this deploy's page cache
+evict_model_cache "${MODELS_DIR}"
 echo "llama-server is ready"
 echo "OpenAI base URL: http://${HOST}:${PORT}/v1"
 echo "Set config/agent.yaml: backend: \"vllm\", vllm.host: \"http://<spark>:${PORT}\", vllm.model: \"${SERVED_MODEL_NAME}\", vllm.options.context_window: $(( CTX_SIZE / PARALLEL ))"

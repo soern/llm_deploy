@@ -14,6 +14,8 @@ PORT="${KYUTAI_PORT:-8009}"
 PID_FILE=".kyutai-tts.pid"
 LOG_FILE=".kyutai-tts.log"
 WORK_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# page-cache eviction helper (defines evict_model_cache)
+source "${WORK_DIR}/../lib/evict-model-cache.sh"
 HF_HOME="${WORK_DIR}/.cache/huggingface"
 READY_URL="http://127.0.0.1:${PORT}/health"
 
@@ -54,6 +56,9 @@ echo "Writing progress to ${LOG_FILE}"
 cat >"${LOG_FILE}" <<EOF
 [$(date -Is)] launching kyutai-tts-en_fr container
 EOF
+
+# free page cache from every deploy's weights: it counts as used GPU memory on unified memory
+evict_model_cache
 
 docker run -d \
   --name "${CONTAINER_NAME}" \
@@ -98,6 +103,9 @@ until curl -fsS "${READY_URL}" >/dev/null 2>&1; do
   echo "  still starting..."
   sleep 10
 done
+
+# server is up: drop this deploy's weight files from the page cache
+evict_model_cache "${HF_HOME}"
 
 echo "kyutai-tts-en_fr is ready"
 echo "OpenAI-shaped base URL: http://${HOST}:${PORT}/v1"
