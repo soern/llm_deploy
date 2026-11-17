@@ -1,0 +1,21 @@
+# systemd timer for evict-model-cache.service. Install: see the comment at the
+# top of evict-model-cache.service (the timer is copied with a plain sudo tee).
+#
+# Why this timer exists: start.sh runs evict_model_cache once per deploy, but
+# containers restarted by Docker's restart policy (restart: unless-stopped /
+# always) reload their weights WITHOUT calling start.sh, and the compose-only
+# deploys (canary-1b-v2, canary-1b-v2-nvfp8, faster-whisper) have no start.sh
+# at all. The timer re-evicts every 2 minutes so the page cache stays dropped
+# regardless of how a container was started.
+
+[Unit]
+Description=Periodically evict model weight files from the page cache
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=2min
+AccuracySec=15s
+Unit=evict-model-cache.service
+
+[Install]
+WantedBy=timers.target

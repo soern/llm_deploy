@@ -1,0 +1,40 @@
+# systemd unit for evict-model-cache.sh (oneshot; the timer runs it every 2 min).
+#
+# The unit runs an INSTALLED, root-owned copy of the script, never the file in
+# the git checkout: a user-writable script must not run as root. The checkout
+# is only READ by the script (to find deploy dirs), via @DGX_SPARK_DIR@ below.
+#
+# Install (on the Spark, from dgx-spark/lib; re-run after every edit of
+# evict-model-cache.sh, because the timer runs the installed copy):
+#   sudo install -D -o root -g root -m 755 evict-model-cache.sh /usr/local/lib/evict-model-cache/evict-model-cache.sh
+#   sed -e "s|@DGX_SPARK_DIR@|$(cd .. && pwd)|" evict-model-cache.service | sudo tee /etc/systemd/system/evict-model-cache.service >/dev/null
+#   sudo tee /etc/systemd/system/evict-model-cache.timer < evict-model-cache.timer >/dev/null
+#   sudo systemctl daemon-reload && sudo systemctl enable --now evict-model-cache.timer
+#   systemctl list-timers evict-model-cache.timer
+#   journalctl -u evict-model-cache -f
+#
+# Optional settings (overrides the Environment= lines below): VAR=value lines
+# in /etc/default/evict-model-cache, e.g. EVICT_MODEL_CACHE_EXTRA_DIRS=/a:/b.
+# The file is optional.
+#
+# Runs as root (the default for a system unit) so that docker named volumes
+# under /var/lib/docker/volumes are readable; bind-mounted model dirs need no root.
+# Start scripts (start.sh) keep sourcing the repo copy as the normal user; no root there.
+
+[Unit]
+Description=Evict model weight files from the page cache (DGX Spark unified memory)
+Documentation=file://@DGX_SPARK_DIR@/lib/README.md
+RequiresMountsFor=@DGX_SPARK_DIR@
+
+[Service]
+Type=oneshot
+WorkingDirectory=/
+EnvironmentFile=-/etc/default/evict-model-cache
+Environment=EVICT_MODEL_CACHE_ROOT=@DGX_SPARK_DIR@
+Environment=EVICT_MODEL_CACHE_MIN_AGE_MIN=10
+ExecStart=/usr/local/lib/evict-model-cache/evict-model-cache.sh
+# Best effort: must not compete with the model servers for CPU or disk.
+Nice=10
+IOSchedulingClass=idle
+NoNewPrivileges=yes
+TimeoutStartSec=300
