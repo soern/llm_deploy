@@ -100,6 +100,29 @@ UNTILED_VAE_ENCODE_MB_PER_MP = float(os.environ.get("UNTILED_VAE_ENCODE_MB_PER_M
 # ...plus this much free memory left over, for estimate error and for other
 # tenants growing during the decode.
 UNTILED_VAE_MARGIN_MB = float(os.environ.get("UNTILED_VAE_MARGIN_MB", "2000"))
+# Tiled-decode seam fix (diffusers #14928 / #15083; see vae_tiling.py).
+#   context (default): each tile is decoded with VAE_TILE_CONTEXT_LATENTS extra
+#     latents of real context per side (cropped off afterwards), larger tiles,
+#     evenly spread. Peak ~ UNTILED_VAE_MB_PER_MP x padded-tile MP.
+#   stock: diffusers' own tiled_decode (256 px tiles, 192 px stride), unchanged.
+_vae_tile_mode_raw = os.environ.get("VAE_TILE_MODE", "context").lower()
+VAE_TILE_MODE = "stock" if _vae_tile_mode_raw == "stock" else "context"
+VAE_TILE_PX = int(os.environ.get("VAE_TILE_PX", "512"))
+VAE_TILE_STRIDE_PX = int(os.environ.get("VAE_TILE_STRIDE_PX", "384"))
+VAE_TILE_CONTEXT_LATENTS = int(os.environ.get("VAE_TILE_CONTEXT_LATENTS", "4"))
+# Decode-time floor for context mode (VAE_TILING=auto only): if the pool has
+# shrunk below the full-size tile's estimate by the time the decode runs
+# (other tenants grew during denoising), decode with these smaller context
+# tiles instead (~1.1 GB at 256/192+4) rather than risk the pool.
+VAE_TILE_SMALL_PX = int(os.environ.get("VAE_TILE_SMALL_PX", "256"))
+VAE_TILE_SMALL_STRIDE_PX = int(os.environ.get("VAE_TILE_SMALL_STRIDE_PX", "192"))
+_ctx_decode_full = None
+_ctx_decode_small = None
+_ctx_decode_small_mb = 0.0
+_ctx_decode_full_mb = 0.0  # estimated peak of one full-size context tile (decode-time check)
+# Mode actually in effect (context falls back to stock if the installed
+# diffusers VAE doesn't match); set by _configure_vae_memory, shown in /health.
+_vae_tile_info: dict = {"mode": "stock", "requested_mode": VAE_TILE_MODE}
 ALPHA_MODE = os.environ.get("ALPHA_MODE", "auto").lower()
 # Alpha values at or below this count as "could be a real transparent pixel".
 ALPHA_LOW_THRESHOLD = int(os.environ.get("ALPHA_LOW_THRESHOLD", "200"))
@@ -160,7 +183,11 @@ REF_MB_PER_MP = float(os.environ.get("REF_MB_PER_MP", "2400"))
 # Peak of a tiled VAE decode/encode: measured 526-530 MB at 4.2 MP. The
 # decode falls back to tiled whenever an untiled one wouldn't fit, so this is
 # the guaranteed cost.
-TILED_VAE_MB = float(os.environ.get("TILED_VAE_MB", "1000"))
+# Unset/empty: 1000 for stock tiles; with context tiles it is derived in
+# _configure_vae_memory from the padded tile area x UNTILED_VAE_MB_PER_MP.
+_TILED_VAE_MB_EXPLICIT = os.environ.get("TILED_VAE_MB", "").strip() != ""
+TILED_VAE_MB = float(os.environ.get("TILED_VAE_MB") or "1000")
+TILED_VAE_DERIVE_MARGIN_MB = float(os.environ.get("TILED_VAE_DERIVE_MARGIN_MB", "500"))
 ADMISSION_MARGIN_MB = float(os.environ.get("ADMISSION_MARGIN_MB", "2000"))
 ADMISSION_WAIT_SECONDS = float(os.environ.get("ADMISSION_WAIT_SECONDS", "60"))
 ADMISSION_POLL_SECONDS = float(os.environ.get("ADMISSION_POLL_SECONDS", "5"))
@@ -300,6 +327,72 @@ def _memory_info_mb() -> Optional[tuple[float, float]]:
     return free, total
 
 
+def _memory_detail() -> str:
+    """Both pool readings, for logs: which one limits admission."""
+    cuda = _cuda_memory_info_mb()
+    host = _host_available_mb()
+    c = f"{cuda[0]:.0f}" if cuda else "?"
+    h = f"{host:.0f}" if host is not None else "?"
+    return f"cuda free {c} MB, host MemAvailable {h} MB"
+
+
+# On this unified-memory box the page cache holding the just-loaded weight
+# files (~33 GB) counts as *used* to cudaMemGetInfo, so admission refused a
+# 6.6 GB request at 4.3 GB "free" on 2026-11-17 until `drop_caches` on the
+# host. POSIX_FADV_DONTNEED drops just our own files' clean cached pages - no
+# privileges needed, other tenants' cache untouched. 0 disables.
+EVICT_WEIGHT_CACHE = os.environ.get("EVICT_WEIGHT_CACHE", "1").lower() not in ("0", "false", "no")
+# Admission-path evictions closer together than this are skipped (queued requests).
+EVICT_WEIGHT_CACHE_MIN_INTERVAL_S = float(os.environ.get("EVICT_WEIGHT_CACHE_MIN_INTERVAL_S", "30"))
+_last_evict_at = 0.0
+
+
+def _evict_weight_page_cache(reason: str) -> None:
+    global _last_evict_at
+    if not EVICT_WEIGHT_CACHE or not hasattr(os, "posix_fadvise"):
+        return
+    _last_evict_at = time.monotonic()
+    try:
+        from huggingface_hub.constants import HF_HUB_CACHE as hub_dir
+    except Exception:
+        hf_home = os.environ.get("HF_HOME") or os.path.expanduser("~/.cache/huggingface")
+        hub_dir = os.path.join(hf_home, "hub")
+    # The FP8 text encoder (~9.4 GB) comes from its own repo, not IMAGE_MODEL_ID.
+    repos = [IMAGE_MODEL_ID] + ([TEXT_ENCODER_FP8_REPO] if TEXT_ENCODER_QUANT == "fp8" else [])
+    repo_dirs = [os.path.join(hub_dir, "models--" + r.replace("/", "--")) for r in repos]
+    missing = [d for d in repo_dirs if not os.path.isdir(d)]
+    if missing:
+        LOG.info(f"Page-cache eviction: not found, skipped: {missing}")
+    before = _memory_detail()
+    files = total = 0
+    seen = set()
+    # Follow symlinks (snapshots/ -> blobs/, or blobs/ / the repo dir itself
+    # linked to another disk) and dedupe by real path: on 2026-11-17 the
+    # plain walk found only 11 small files (0.0 GiB) on the Spark.
+    for root, _dirs, names in (w for d in repo_dirs if os.path.isdir(d) for w in os.walk(d, followlinks=True)):
+        for name in names:
+            path = os.path.realpath(os.path.join(root, name))
+            if path in seen or not os.path.isfile(path):
+                continue
+            seen.add(path)
+            try:
+                fd = os.open(path, os.O_RDONLY)
+                try:
+                    total += os.fstat(fd).st_size
+                    # DONTNEED skips dirty pages (fresh download): flush first.
+                    os.fdatasync(fd)
+                    os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+                    files += 1
+                finally:
+                    os.close(fd)
+            except OSError as exc:
+                LOG.warning(f"Page-cache eviction failed for {path}: {exc}")
+    LOG.info(
+        f"Evicted weight files from page cache ({reason}): {files} files, {total / 2**30:.1f} GiB; "
+        f"before: {before}; after: {_memory_detail()}"
+    )
+
+
 def _request_cost_mb(output_pixels: int, n: int, n_refs: int) -> float:
     """Estimated peak growth of one request: denoising the output, the
     references' KV cache, and a tiled VAE pass (no margin)."""
@@ -338,6 +431,7 @@ async def _await_memory_headroom(
 
     need_mb = _request_need_mb(output_pixels, n, n_refs)
     waited_from = time.monotonic()
+    evicted = False
     while True:
         info = _memory_info_mb()
         if info is None:
@@ -347,11 +441,19 @@ async def _await_memory_headroom(
             if time.monotonic() - waited_from > 1:
                 LOG.info(f"Memory freed up after {time.monotonic() - waited_from:.0f}s: {free_mb:.0f} MB free, need {need_mb:.0f} MB")
             return
+        if not evicted:
+            # Cheap and idempotent: our weights may have been re-cached since
+            # startup (e.g. by a reload). Re-check right away. Off the event
+            # loop: the walk and fdatasync can take seconds.
+            evicted = True
+            if time.monotonic() - _last_evict_at >= EVICT_WEIGHT_CACHE_MIN_INTERVAL_S:
+                await asyncio.to_thread(_evict_weight_page_cache, "admission short of memory")
+            continue
         if time.monotonic() >= deadline:
             break
-        if time.monotonic() - waited_from < ADMISSION_POLL_SECONDS:
+        if time.monotonic() - waited_from < ADMISSION_POLL_SECONDS + 1:
             LOG.info(
-                f"Waiting for memory: {free_mb:.0f} MB free of {total_mb:.0f} MB, need {need_mb:.0f} MB "
+                f"Waiting for memory: {free_mb:.0f} MB free of {total_mb:.0f} MB ({_memory_detail()}), need {need_mb:.0f} MB "
                 f"({output_pixels / 1e6:.2f} MP output, n={n}, {n_refs} reference image(s)); "
                 f"up to {max(0.0, deadline - time.monotonic()):.0f}s"
             )
@@ -363,7 +465,10 @@ async def _await_memory_headroom(
         if fit
         else "Not even 512x512 fits right now - retry later."
     )
-    LOG.warning(f"Refusing request after {time.monotonic() - waited_from:.0f}s: {free_mb:.0f} MB free, need {need_mb:.0f} MB; suggested {fit}")
+    LOG.warning(
+        f"Refusing request after {time.monotonic() - waited_from:.0f}s: {free_mb:.0f} MB free "
+        f"({_memory_detail()}), need {need_mb:.0f} MB; suggested {fit}"
+    )
     raise HTTPException(
         status_code=503,
         detail=(
@@ -413,8 +518,10 @@ def _configure_vae_memory(pipe) -> None:
     are set) and _install_adaptive_tiling then switches it off per call when
     the pool has room for an untiled pass.
     """
+    global TILED_VAE_MB, _vae_tile_info
     if VAE_TILING == "never":
         LOG.info("VAE tiling disabled by VAE_TILING=0 - expect a large decode-time memory peak")
+        _vae_tile_info = {"mode": "untiled", "requested_mode": VAE_TILE_MODE}
         return
     for name in ("enable_vae_tiling", "enable_vae_slicing"):
         # Prefer the pipeline-level helpers; fall back to the VAE's own
@@ -431,8 +538,82 @@ def _configure_vae_memory(pipe) -> None:
             LOG.info(f"vae.{vae_method}() enabled")
         except Exception as exc:
             LOG.warning(f"Could not enable {name}: {exc}")
+    _configure_tile_mode(pipe.vae)
     if VAE_TILING == "auto":
         _install_adaptive_tiling(pipe)
+
+
+def _configure_tile_mode(vae) -> None:
+    """Install the context-tiled decode (VAE_TILE_MODE=context) or keep stock.
+    Never raises: any mismatch with the installed diffusers logs a warning and
+    leaves the stock tiled decode in place."""
+    global TILED_VAE_MB, _vae_tile_info, _ctx_decode_full, _ctx_decode_small, _ctx_decode_small_mb, _ctx_decode_full_mb
+    info = {"mode": "stock", "requested_mode": VAE_TILE_MODE}
+    if VAE_TILE_MODE == "context":
+        try:
+            import vae_tiling
+
+            reason = vae_tiling.install_context_tiling(
+                vae, VAE_TILE_PX, VAE_TILE_STRIDE_PX, VAE_TILE_CONTEXT_LATENTS
+            )
+        except Exception as exc:
+            reason = f"{type(exc).__name__}: {exc}"
+        if reason:
+            LOG.warning(f"VAE_TILE_MODE=context unavailable ({reason}) - falling back to stock tiled decode")
+        else:
+            padded = vae_tiling.padded_tile_px(VAE_TILE_PX, VAE_TILE_CONTEXT_LATENTS)
+            _ctx_decode_full = vae.tiled_decode
+            try:
+                _ctx_decode_small = vae_tiling.make_context_tiled_decode(
+                    vae, VAE_TILE_SMALL_PX, VAE_TILE_SMALL_STRIDE_PX, VAE_TILE_CONTEXT_LATENTS
+                )
+                small_padded = vae_tiling.padded_tile_px(VAE_TILE_SMALL_PX, VAE_TILE_CONTEXT_LATENTS)
+                _ctx_decode_small_mb = small_padded * small_padded / 1e6 * UNTILED_VAE_MB_PER_MP
+            except Exception as exc:
+                _ctx_decode_small = None
+                LOG.warning(f"Small-tile fallback unavailable ({type(exc).__name__}: {exc})")
+            info = {
+                "mode": "context",
+                "requested_mode": VAE_TILE_MODE,
+                "tile_px": VAE_TILE_PX,
+                "stride_px": VAE_TILE_STRIDE_PX,
+                "context_latents": VAE_TILE_CONTEXT_LATENTS,
+                "padded_tile_px": padded,
+                "small_fallback": (
+                    f"{VAE_TILE_SMALL_PX}/{VAE_TILE_SMALL_STRIDE_PX}+{VAE_TILE_CONTEXT_LATENTS}"
+                    if _ctx_decode_small is not None else None
+                ),
+            }
+            # Measured 2026-11-17: 2980-3002 MB reserved at 512/384+4 (4.23 MP),
+            # vs 3072 estimated here - the per-padded-tile rate holds.
+            _ctx_decode_full_mb = padded * padded / 1e6 * UNTILED_VAE_MB_PER_MP
+            if not _TILED_VAE_MB_EXPLICIT:
+                # Admission only needs the guaranteed floor: in auto mode the
+                # decode falls back to small context tiles when the full ones
+                # don't fit at decode time, so reserve those (~1.1 GB), not the
+                # full tile (~3 GB) - otherwise requests that fit with stock
+                # tiles get refused (2026-11-17: 503 at 4.3 GB free).
+                floor_mb = _ctx_decode_small_mb if (VAE_TILING == "auto" and _ctx_decode_small is not None) else _ctx_decode_full_mb
+                TILED_VAE_MB = floor_mb + TILED_VAE_DERIVE_MARGIN_MB
+                info["tiled_vae_mb_derived"] = round(TILED_VAE_MB)
+            LOG.info(
+                f"VAE tiled decode: context mode, {VAE_TILE_PX} px tiles / {VAE_TILE_STRIDE_PX} px stride "
+                f"+ {VAE_TILE_CONTEXT_LATENTS} latents context ({padded} px padded tile, "
+                f"TILED_VAE_MB={TILED_VAE_MB:.0f}{'' if _TILED_VAE_MB_EXPLICIT else ' derived'})"
+            )
+    if info["mode"] == "stock":
+        info["tile_px"] = int(getattr(vae, "tile_sample_min_height", 0) or 0)
+        info["stride_px"] = int(getattr(vae, "tile_sample_stride_height", 0) or 0)
+    _vae_tile_info = info
+
+
+def _tile_label(small: bool = False) -> str:
+    i = _vae_tile_info
+    if i.get("mode") == "context":
+        if small:
+            return f"context-small {VAE_TILE_SMALL_PX}/{VAE_TILE_SMALL_STRIDE_PX}+{i['context_latents']}"
+        return f"context {i['tile_px']}/{i['stride_px']}+{i['context_latents']}"
+    return f"stock {i.get('tile_px', '?')}/{i.get('stride_px', '?')}"
 
 
 def _install_adaptive_tiling(pipe) -> None:
@@ -464,6 +645,16 @@ def _install_adaptive_tiling(pipe) -> None:
         free_mb = info[0] if info else 0.0
         untiled = info is not None and free_mb >= need_mb
         vae.use_tiling = not untiled
+        small = False
+        if op == "decode" and _ctx_decode_full is not None:
+            # Context tiles cost ~TILED_VAE_MB, not the ~0.5 GB of stock tiles:
+            # if the pool shrank since admission, fall back to small context tiles.
+            small = (
+                not untiled
+                and _ctx_decode_small is not None
+                and free_mb < _ctx_decode_full_mb + UNTILED_VAE_MARGIN_MB
+            )
+            vae.tiled_decode = _ctx_decode_small if small else _ctx_decode_full
         _last_vae_decision = {
             "op": op,
             "tiled": not untiled,
@@ -471,9 +662,10 @@ def _install_adaptive_tiling(pipe) -> None:
             "free_mb": round(free_mb),
             "need_mb": round(need_mb),
             "at": int(time.time()),
+            "tile_mode": (_vae_tile_info.get("mode") + ("-small" if small else "")) if not untiled else None,
         }
         LOG.info(
-            f"VAE {op}: {'tiled' if not untiled else 'untiled'} "
+            f"VAE {op}: {'tiled [' + _tile_label(small) + ']' if not untiled else 'untiled'} "
             f"({pixels / 1e6:.2f} MP, {free_mb:.0f} MB free, untiled needs {need_mb:.0f} MB)"
         )
 
@@ -499,7 +691,7 @@ def _install_adaptive_tiling(pipe) -> None:
             mp = decision.get("pixels", 0) / 1e6
             LOG.info(
                 f"VAE {op} peak: +{peak_reserved_mb:.0f} MB reserved, +{peak_allocated_mb:.0f} MB allocated "
-                f"({'tiled' if decision.get('tiled') else 'untiled'}, {mp:.2f} MP"
+                f"({'tiled [' + _tile_label(str(decision.get('tile_mode', '')).endswith('-small')) + ']' if decision.get('tiled') else 'untiled'}, {mp:.2f} MP"
                 + (f", {peak_reserved_mb / mp:.0f} MB/MP" if mp else "")
                 + ")"
             )
@@ -678,6 +870,7 @@ def _load_pipeline() -> None:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     _load_pipeline()
+    _evict_weight_page_cache("after model load")
     yield
 
 
@@ -713,6 +906,7 @@ async def health() -> dict:
         "untiled_vae_mb_per_mp": UNTILED_VAE_MB_PER_MP,
         "untiled_vae_encode_mb_per_mp": UNTILED_VAE_ENCODE_MB_PER_MP,
         "untiled_vae_margin_mb": UNTILED_VAE_MARGIN_MB,
+        "vae_tile": _vae_tile_info,
         "last_vae_decision": _last_vae_decision,
         "steps": _effective_steps(NUM_INFERENCE_STEPS),
         "fixed_schedule": _fixed_schedule_steps is not None,

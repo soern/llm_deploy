@@ -27,6 +27,8 @@ PORT="${QWEN_IMAGE_PORT:-8002}"
 PID_FILE=".qwen-image.pid"
 LOG_FILE=".qwen-image.log"
 WORK_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# page-cache eviction helper (defines evict_model_cache)
+source "${WORK_DIR}/../lib/evict-model-cache.sh"
 HF_HOME="${WORK_DIR}/.cache/huggingface"
 READY_URL="http://127.0.0.1:${PORT}/health"
 
@@ -51,7 +53,8 @@ ATTENTION_BACKEND="${ATTENTION_BACKEND:-_native_cudnn}"
 # Values measured with the allocator on 2026-10-11.
 DENOISE_MB_PER_MP="${DENOISE_MB_PER_MP:-250}"
 REF_MB_PER_MP="${REF_MB_PER_MP:-2400}"
-TILED_VAE_MB="${TILED_VAE_MB:-1000}"
+# empty = derive from the VAE tile size (1000 for VAE_TILE_MODE=stock)
+TILED_VAE_MB="${TILED_VAE_MB:-}"
 ADMISSION_MARGIN_MB="${ADMISSION_MARGIN_MB:-2000}"
 ADMISSION_WAIT_SECONDS="${ADMISSION_WAIT_SECONDS:-60}"
 # VAE tiling: auto = untiled (no seams) only when the pool has room right
@@ -59,6 +62,12 @@ ADMISSION_WAIT_SECONDS="${ADMISSION_WAIT_SECONDS:-60}"
 # (~30 GB at 4.2 MP; froze the box 2026-10-08 and 2026-10-10), untiled encode
 # 2.4 GB/MP, tiled ~0.5 GB. 1 = always tiled, 0 = never (A/B testing only).
 VAE_TILING="${VAE_TILING:-auto}"
+# Tiled decode: context = seam-reducing (vae_tiling.py, diffusers #14928/#15083),
+# stock = diffusers' own 256/192 px tiles. Peak ~ (tile + 2*context*16)^2 MP x 7.5 GB.
+VAE_TILE_MODE="${VAE_TILE_MODE:-context}"
+VAE_TILE_PX="${VAE_TILE_PX:-512}"
+VAE_TILE_STRIDE_PX="${VAE_TILE_STRIDE_PX:-384}"
+VAE_TILE_CONTEXT_LATENTS="${VAE_TILE_CONTEXT_LATENTS:-4}"
 UNTILED_VAE_MB_PER_MP="${UNTILED_VAE_MB_PER_MP:-7500}"
 UNTILED_VAE_ENCODE_MB_PER_MP="${UNTILED_VAE_ENCODE_MB_PER_MP:-2600}"
 UNTILED_VAE_MARGIN_MB="${UNTILED_VAE_MARGIN_MB:-2000}"
@@ -101,13 +110,16 @@ docker build "${build_args[@]}" -t "${IMAGE}" "${WORK_DIR}"
 
 echo "Starting Qwen-Image-2.1 container for ${IMAGE_MODEL_ID}"
 echo "DiT bf16, text encoder: ${TEXT_ENCODER_QUANT}, steps: ${NUM_INFERENCE_STEPS}, true_cfg_scale: ${TRUE_CFG_SCALE}"
-echo "Attention backend: ${ATTENTION_BACKEND}, admission: ${DENOISE_MB_PER_MP} MB/MP output + ${REF_MB_PER_MP} MB/MP refs + ${TILED_VAE_MB} + ${ADMISSION_MARGIN_MB} MB (wait ${ADMISSION_WAIT_SECONDS}s), vae tiling: ${VAE_TILING} (untiled margin ${UNTILED_VAE_MARGIN_MB} MB), oom_score_adj: ${OOM_SCORE_ADJ}"
+echo "Attention backend: ${ATTENTION_BACKEND}, admission: ${DENOISE_MB_PER_MP} MB/MP output + ${REF_MB_PER_MP} MB/MP refs + ${TILED_VAE_MB:-derived} + ${ADMISSION_MARGIN_MB} MB (wait ${ADMISSION_WAIT_SECONDS}s), vae tiling: ${VAE_TILING}, tile mode: ${VAE_TILE_MODE} ${VAE_TILE_PX}/${VAE_TILE_STRIDE_PX}+${VAE_TILE_CONTEXT_LATENTS} (untiled margin ${UNTILED_VAE_MARGIN_MB} MB), oom_score_adj: ${OOM_SCORE_ADJ}"
 echo "Listening on ${HOST}:${PORT}"
 echo "Writing progress to ${LOG_FILE}"
 
 cat >"${LOG_FILE}" <<EOF
 [$(date -Is)] launching qwen-image-2.1 container
 EOF
+
+# free page cache from every deploy's weights: it counts as used GPU memory on unified memory
+evict_model_cache
 
 docker run -d \
   --name "${CONTAINER_NAME}" \
@@ -128,6 +140,10 @@ docker run -d \
   -e ADMISSION_MARGIN_MB="${ADMISSION_MARGIN_MB}" \
   -e ADMISSION_WAIT_SECONDS="${ADMISSION_WAIT_SECONDS}" \
   -e VAE_TILING="${VAE_TILING}" \
+  -e VAE_TILE_MODE="${VAE_TILE_MODE}" \
+  -e VAE_TILE_PX="${VAE_TILE_PX}" \
+  -e VAE_TILE_STRIDE_PX="${VAE_TILE_STRIDE_PX}" \
+  -e VAE_TILE_CONTEXT_LATENTS="${VAE_TILE_CONTEXT_LATENTS}" \
   -e UNTILED_VAE_MB_PER_MP="${UNTILED_VAE_MB_PER_MP}" \
   -e UNTILED_VAE_ENCODE_MB_PER_MP="${UNTILED_VAE_ENCODE_MB_PER_MP}" \
   -e UNTILED_VAE_MARGIN_MB="${UNTILED_VAE_MARGIN_MB}" \
@@ -165,6 +181,9 @@ until curl -fsS "${READY_URL}" >/dev/null 2>&1; do
   echo "  still starting..."
   sleep 10
 done
+
+# server is up: drop this deploy's weight files from the page cache
+evict_model_cache "${HF_HOME}"
 
 echo "qwen-image-2.1 is ready"
 echo "OpenAI-shaped base URL: http://${HOST}:${PORT}/v1"

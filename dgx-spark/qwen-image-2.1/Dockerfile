@@ -37,7 +37,7 @@ assert 'sample_sigmas' in inspect.signature(P.__init__).parameters, \
 'diffusers lacks PR #14950 (sample_sigmas) - rebuild with --no-cache'"
 
 WORKDIR /app
-COPY server.py /app/server.py
+COPY server.py vae_tiling.py /app/
 
 # Override at runtime:
 #   IMAGE_MODEL_ID=Qwen/Qwen-Image-2.1-Turbo  (Qwen/Qwen-Image-2.1 = base model)
@@ -47,6 +47,8 @@ COPY server.py /app/server.py
 #   TEXT_ENCODER_QUANT=fp8   (FP8-stored Qwen3-VL encoder; none = bf16)
 #   HF_TOKEN=hf_...         (optional; repo is not gated)
 #   ATTENTION_BACKEND=_native_cudnn  (2.8x on the masked kv-cache path)
+#   VAE_TILE_MODE=context    (seam-reducing tiled decode; stock = diffusers' own)
+#   VAE_TILE_PX=512, VAE_TILE_STRIDE_PX=384, VAE_TILE_CONTEXT_LATENTS=4
 #   DENOISE_MB_PER_MP=250, REF_MB_PER_MP=2400, ADMISSION_WAIT_SECONDS=60  (size-aware admission)
 # expandable_segments cuts allocator fragmentation across varying request
 # sizes - this server sees 1024^2 through 2752x1536 in the same process, and

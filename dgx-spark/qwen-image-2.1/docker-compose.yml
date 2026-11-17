@@ -22,10 +22,14 @@ services:
       # Size-aware admission: wait for room, 503 only after ADMISSION_WAIT_SECONDS
       DENOISE_MB_PER_MP: ${DENOISE_MB_PER_MP:-250}   # measured 2026-10-11, see README
       REF_MB_PER_MP: ${REF_MB_PER_MP:-2400}
-      TILED_VAE_MB: ${TILED_VAE_MB:-1000}
+      TILED_VAE_MB: ${TILED_VAE_MB:-}   # empty = derive from the VAE tile size (1000 for stock tiles)
       ADMISSION_MARGIN_MB: ${ADMISSION_MARGIN_MB:-2000}
       ADMISSION_WAIT_SECONDS: ${ADMISSION_WAIT_SECONDS:-60}
       VAE_TILING: ${VAE_TILING:-auto}   # auto | 1 (always tiled) | 0 (never)
+      VAE_TILE_MODE: ${VAE_TILE_MODE:-context}   # context = seam-reducing tiled decode | stock = diffusers' own
+      VAE_TILE_PX: ${VAE_TILE_PX:-512}   # tile edge (px, multiple of 16); decode peak ~ (tile + 2*context)^2
+      VAE_TILE_STRIDE_PX: ${VAE_TILE_STRIDE_PX:-384}   # must be < VAE_TILE_PX; overlap = tile - stride
+      VAE_TILE_CONTEXT_LATENTS: ${VAE_TILE_CONTEXT_LATENTS:-4}   # extra latents (16 px each) decoded around each tile, then cropped
       UNTILED_VAE_MB_PER_MP: ${UNTILED_VAE_MB_PER_MP:-7500}   # decode; measured 7190
       UNTILED_VAE_ENCODE_MB_PER_MP: ${UNTILED_VAE_ENCODE_MB_PER_MP:-2600}   # measured 2394
       UNTILED_VAE_MARGIN_MB: ${UNTILED_VAE_MARGIN_MB:-2000}

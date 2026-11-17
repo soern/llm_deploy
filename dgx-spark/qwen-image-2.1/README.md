@@ -312,6 +312,54 @@ same seam reported for Qwen-Image-2.1 on DGX Spark in the NVIDIA forums).
 It hits generations and edits alike (every output is VAE-decoded; edits also
 VAE-encode their reference images).
 
+**Seam root cause and the `context` tile mode.** Per
+[diffusers #14928](https://github.com/huggingface/diffusers/issues/14928) /
+[#15083](https://github.com/huggingface/diffusers/issues/15083), stock
+`tiled_decode` (a) decodes every 16-latent tile with the causal 3D convs
+zero-padded at the tile border, so border pixels are wrong and the linear
+cross-fade blends wrong pixels into stripes, and (b) uses tiles and a 4-latent
+overlap far smaller than the decoder's receptive field. `vae_tiling.py`
+(installed on the VAE instance at startup; diffusers is not modified)
+replaces `tiled_decode` for `VAE_TILE_MODE=context` (default): each tile is
+decoded with `VAE_TILE_CONTEXT_LATENTS` (4 = 64 px) extra latents of real
+context per side (clamped at the image edge), the context is cropped off,
+then tiles are blended as upstream does. Tiles are spread evenly (no thin
+last row/column) and blended over the overlap actually used. If the installed
+diffusers VAE doesn't match what the patch expects, startup logs a warning and
+keeps the stock path. `VAE_TILE_MODE=stock` restores diffusers' behaviour
+exactly (256 px tiles / 192 px stride, `TILED_VAE_MB` 1000).
+
+| Env | Default | Meaning |
+|---|---|---|
+| `VAE_TILE_MODE` | `context` | `context` or `stock` |
+| `VAE_TILE_PX` / `VAE_TILE_STRIDE_PX` | 512 / 384 | tile edge / stride, multiples of 16, stride < tile (overlap 128 px). Also used by the (stock) tiled *encode* of edit references |
+| `VAE_TILE_CONTEXT_LATENTS` | 4 | extra latents (16 px each) decoded around each tile, then cropped |
+| `VAE_TILE_SMALL_PX` / `VAE_TILE_SMALL_STRIDE_PX` | 256 / 192 | decode-time floor (`VAE_TILING=auto` only): if free memory at decode time is below `TILED_VAE_MB + UNTILED_VAE_MARGIN_MB` (other tenants grew during denoising), decode with these smaller context tiles (~1.1 GB) instead. Logged as `tiled [context-small ...]`, `/health` `last_vae_decision.tile_mode` = `context-small` |
+| `TILED_VAE_MB` | empty = derived | admission estimate of a tiled decode: `(tile + 2*context*16)^2 / 1e6 x UNTILED_VAE_MB_PER_MP + 500`, using the **small fallback** tile in `VAE_TILING=auto` (≈ 1.6 GB: the decode drops to small tiles if the full ones don't fit then) and the full tile otherwise (≈ 3.6 GB); 1000 for `stock`. Set it to override |
+
+Expected, **not yet measured on the Spark**: peak ≈ 640² px = 0.41 MP × ~7.5
+GB/MP ≈ 3 GB per tile (vs ~0.5 GB for stock tiles), so tiled decode is ~6x
+the old tiled peak but still ~10x below an untiled 2048² decode; 2x the stock
+decode time or less is plausible (more pixels decoded: ~1.8x). On a CPU test
+with a tiny random VAE, error vs untiled dropped from MAE 0.093 (stock) to
+0.027 (context 2) / 0.008 (context 8) at equal small tile sizes; the
+published fix reports 0.0097 -> 0.0028 on the real model. Larger tiles or more
+context trade memory for fewer seams (`VAE_TILE_PX=768 VAE_TILE_STRIDE_PX=576`
+≈ 6.5 GB peak). The adaptive logic is unchanged: `auto` still decodes untiled
+whenever the pool has room, else uses the tiled path selected here.
+
+Test procedure on the Spark: (1) start with `VAE_TILING=1`, generate a
+2048×2048 image with a smooth subject (fog/sky) and a fixed seed, in
+`VAE_TILE_MODE=stock` and then `context`; compare the images for stripes every
+~192 px (stock) vs none/fainter. (2) When memory allows, run `VAE_TILING=0` (or
+`auto` with ≥ 33 GB free) for the untiled reference with the same seed and
+diff it against both. (3) Check the log lines
+`VAE decode: tiled [context 512/384+4] ...` and `VAE decode peak: +NNNN MB
+reserved ... (tiled [context 512/384+4], 4.19 MP, ...)` against the ~3 GB
+expectation, and `/health` `vae_tile` (mode actually in effect, tile params,
+derived `TILED_VAE_MB`) next to `last_vae_decision`. Update `TILED_VAE_MB`
+derivation (`TILED_VAE_DERIVE_MARGIN_MB`) if the measured peak differs.
+
 `VAE_TILING` picks the trade-off:
 
 | Value | Behaviour |
@@ -393,6 +441,7 @@ These guards ship by default:
 | Admission control | size-aware, see below | a request that doesn't fit **waits** for memory, and gets a **503** naming the largest size that fits only after `ADMISSION_WAIT_SECONDS`. Free memory is the smaller of `torch.cuda.mem_get_info()` and the host's `MemAvailable`: on 2026-10-09 the CUDA number let a request through with only 3.2-4.4 GB actually available. The VAE tiling decision uses the same number |
 | Restart policy | `on-failure:2` (`RESTART_POLICY` in `start.sh`) | a crashed or OOM-killed server comes back at most twice, instead of reloading ~23 GB over and over into a box that is short of memory. Not restarted after a reboot or `docker stop` |
 | Fragmentation | `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` | one process serves 1024² … 2752×1536; varying sizes fragment the caching allocator |
+| Weight page cache | `EVICT_WEIGHT_CACHE` (default `1`) | after the model loads (and again when a request is short of memory), `posix_fadvise(DONTNEED)` drops this model's HF cache files (`IMAGE_MODEL_ID` + `TEXT_ENCODER_FP8_REPO`, symlinks followed into the shared `hub/blobs/` store, ~24 GB) from the host page cache - no privileges, other tenants' cache untouched. On this unified-memory box cached file pages count as *used* to `cudaMemGetInfo`: on 2026-11-17 a 6.6 GB request got a 503 at 4.3 GB "free" right after startup until `sync; echo 3 > /proc/sys/vm/drop_caches` on the host. Wait/refuse logs now show both the CUDA and the `MemAvailable` reading |
 | Decode peak | `VAE_TILING` (default `auto`) | untiled VAE decode only when the pool has room for it at decode time, else tiled: ~1–2 GB peak instead of ~11 GB (see "Decode peak" above) |
 
 #### Size-aware admission (2026-10-11)
@@ -403,13 +452,13 @@ needs
 
 ```
 n × (output_MP × DENOISE_MB_PER_MP (250) + ref_MP × REF_MB_PER_MP (2400))
-  + TILED_VAE_MB (1000) + ADMISSION_MARGIN_MB (2000)
+  + TILED_VAE_MB (derived ≈ 1.6 GB with context tiles in auto mode, ≈ 3.6 GB with VAE_TILING=1; 1000 for stock) + ADMISSION_MARGIN_MB (2000)
 ```
 
 where `ref_MP` is ~1.05 MP per reference image (the pipeline resizes every
 reference to `EDIT_OUTPUT_RESOLUTION²`). That is ~3.3 GB at 1024², ~4.0 GB at
 2048², ~5.8 GB for a default 1 MP edit with one reference, ~6.6 GB for a
-4.2 MP edit, ~23 GB for an edit with 8 references.
+4.2 MP edit, ~23 GB for an edit with 8 references. (These figures assume the stock 1000 MB tiled-VAE term; with context tiles in auto mode add ~0.6 GB.)
 
 Calibration — measured with the allocator on 2026-10-11 (`Request peak` and
 `VAE … peak` log lines):
@@ -418,7 +467,8 @@ Calibration — measured with the allocator on 2026-10-11 (`Request peak` and
 |---|---|---|
 | Denoising (target tokens) | whole tiled 2048² request +548 MB, 526 of it the decode → < 100 MB at 4.19 MP | `DENOISE_MB_PER_MP` 250 |
 | Reference KV cache (held for the whole request) | ~2.1 GB at decode time for one 1 MP reference vs 22 MB without; theory 32 blocks × K+V × 4096 × bf16 ≈ 0.5 MB/token ≈ 2.15 GB/MP | `REF_MB_PER_MP` 2400 |
-| Tiled VAE decode | 526–530 MB at 4.2 MP | `TILED_VAE_MB` 1000 |
+| Tiled VAE decode (stock tiles) | 526–530 MB at 4.2 MP | `TILED_VAE_MB` 1000 (stock only) |
+| Tiled VAE decode (context 512/384+4) | 2980–3002 MB reserved at 4.23 MP, ~10 s (2026-11-17) | full-tile estimate 3072 MB (+500 when used for admission) |
 | Untiled VAE decode | 7183 / 7193 MB/MP | `UNTILED_VAE_MB_PER_MP` 7500 |
 | Untiled VAE encode | 2394 MB/MP (twice) | `UNTILED_VAE_ENCODE_MB_PER_MP` 2600 |
 
