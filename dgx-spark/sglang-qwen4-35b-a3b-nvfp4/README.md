@@ -100,11 +100,13 @@ cookbook-faithful.
 - No `--kv-cache-dtype` — the Qwen4 NVFP4 recipe leaves it to SGLang defaults (the
   Qwen3.8 deploy set `fp8_e4m3` because that checkpoint declared no KV quant; Qwen4's
   cookbook doesn't).
-- `MAX_TOTAL_TOKENS` / `MAX_MAMBA_CACHE_SIZE` are **unset by default** so SGLang
-  auto-sizes the pools from free memory. On a box shared with `qwen3-tts` /
-  `qwen-image-2.1`, set them to pin the footprint (the Qwen3.8 deploy pinned
-  `MAX_TOTAL_TOKENS=262144` / `MAX_MAMBA_CACHE_SIZE=32`); re-derive for Qwen4 before
-  trusting those numbers.
+- **`MAX_TOTAL_TOKENS=524288` is pinned by default.** `--mem-fraction-static` is a
+  fraction of memory *free at startup*, so the auto-sized pool differs wildly with the
+  box's state (measured here: 895k tokens on an empty box vs ~263k with qwen-image
+  loaded). Pinning `--max-total-tokens` makes the KV+mamba pool an absolute size
+  (~5.1 GB measured for 524288 with NVFP4+DFlash2) no matter what else is loaded;
+  `--mem-fraction-static` then acts only as a ceiling. `MAX_MAMBA_CACHE_SIZE` stays
+  unset. `MAX_TOTAL_TOKENS=""` restores free-memory sizing.
 
 ### Chat template
 
@@ -174,7 +176,7 @@ SPEC_ALGO=mtp ./start.sh
 ```
 
 Useful overrides (env, see top of `start.sh`): `SPEC_ALGO`, `MODEL_ID`,
-`MEM_FRACTION_STATIC`, `MAX_RUNNING_REQUESTS`, `MAX_TOTAL_TOKENS`, `MAX_MAMBA_CACHE_SIZE`,
+`MEM_FRACTION_STATIC`, `MAX_RUNNING_REQUESTS`, `MAX_TOTAL_TOKENS` (default 524288), `MAX_MAMBA_CACHE_SIZE`,
 `PORT`, `CONTAINER_NAME`, `SERVED_MODEL_NAME`, `IMAGE`, `GPU_DOCKER_ARG`,
 `DRAFT_MODEL_ID`, `MTP_NUM_STEPS`, `MTP_NUM_DRAFT_TOKENS`.
 

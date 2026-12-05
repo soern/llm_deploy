@@ -44,12 +44,18 @@ DRAFT_MODEL_ID="${DRAFT_MODEL_ID:-RadixArk/Qwen4-35B-A3B-Dflash2}"
 
 MAX_RUNNING_REQUESTS="${MAX_RUNNING_REQUESTS:-8}"
 
-# Optional explicit cache pinning (shared-box safety, see README). Left unset by default
-# so SGLang auto-sizes the KV/mamba pools from the cookbook recipe. On a box that also
-# runs qwen3-tts / qwen-image, set MAX_TOTAL_TOKENS and/or MAX_MAMBA_CACHE_SIZE to pin
-# the footprint so boot-time headroom doesn't depend on what else is loaded.
-MAX_TOTAL_TOKENS="${MAX_TOTAL_TOKENS:-}"
-MAX_MAMBA_CACHE_SIZE="${MAX_MAMBA_CACHE_SIZE:-}"
+# Absolute cache sizing (predictable footprint on a shared box).
+# --mem-fraction-static is a fraction of the memory FREE AT STARTUP, so the KV/mamba pool
+# SGLang auto-sizes depends on what else is loaded when this server boots (observed on
+# this box: 895k tokens alone vs ~263k with qwen-image loaded). To make consumption
+# absolute, pin the pool with --max-total-tokens (and optionally --max-mamba-cache-size);
+# then the pool is a fixed size regardless of startup state, and mem-fraction only acts
+# as a ceiling. Default 524288 tokens measured: main+draft KV + mamba slots ~= 5.1 GB
+# (2026-12-05, NVFP4+DFlash2); a request is then limited to ~263k tokens of context.
+# Raise it for more context/headroom, or set MAX_TOTAL_TOKENS="" to fall back to SGLang's
+# free-memory sizing.
+MAX_TOTAL_TOKENS="${MAX_TOTAL_TOKENS-524288}"
+MAX_MAMBA_CACHE_SIZE="${MAX_MAMBA_CACHE_SIZE-}"
 
 # OOM kill order on the Spark: qwen3-tts (+800) first, then qwen-image (+500),
 # this container last. GPU allocations don't count toward a process's OOM score on
@@ -143,6 +149,8 @@ if docker ps -a --format '{{.Names}}' | grep -qx "${CONTAINER_NAME}"; then
   docker rm "${CONTAINER_NAME}" >/dev/null
 fi
 
+# Note: --mem-fraction-static below is a ceiling only; the absolute pool size is
+# pinned via --max-total-tokens, appended after the array below when set.
 SGLANG_ARGS=(
   -m sglang.launch_server
   --model-path "${MODEL_ID}"
@@ -209,7 +217,7 @@ if [[ "${SPEC_ALGO}" == "dflash2" ]]; then
 fi
 echo "Served model name: ${SERVED_MODEL_NAME}"
 echo "Listening on ${HOST}:${PORT}"
-echo "mem-fraction-static: ${MEM_FRACTION_STATIC}  max-running-requests: ${MAX_RUNNING_REQUESTS}"
+echo "mem-fraction-static: ${MEM_FRACTION_STATIC} (ceiling)  max-total-tokens: ${MAX_TOTAL_TOKENS:-<auto>}  max-running-requests: ${MAX_RUNNING_REQUESTS}"
 echo "Writing progress to ${LOG_FILE}"
 
 cat >"${LOG_FILE}" <<EOF
