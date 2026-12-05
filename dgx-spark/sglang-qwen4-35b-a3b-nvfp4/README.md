@@ -137,6 +137,32 @@ this unified-memory hardware) and `journalctl -u earlyoom`. If you bump
 `mem-fraction` or run concurrent heavy tenants, expect `earlyoom` SIGTERM kills
 (`exit code -15`) rather than a hard freeze — same behaviour as the Qwen3.8 deploy.
 
+## Measured on this box (2026-12-04/05)
+
+`bench.py` (streaming, unique cache-busting prompts per run, 2 runs per size, thinking
+off, 400 output tokens, DFlash2 active, NVFP4). Prefill tok/s = prompt tokens / TTFT;
+decode tok/s = (completion_tokens-1) / streamed-token span. Server-reported token
+counts (`usage`). Run 1 of each size is slower than run 2 (first long prompt of a new
+size pays a warm-up cost); the table uses run 2 (steady state).
+
+| Prompt | TTFT | Prefill tok/s | Decode tok/s |
+|---|---|---|---|
+| ~10k (10,073) | 2.3 s | 4,397 | 44.3 |
+| ~50k (49,963) | 11.4 s | 4,390 | 45.1 |
+| ~100k (99,970) | 24.0 s | 4,159 | 46.5 |
+
+Re-run 2026-12-05 with the pinned `MAX_TOTAL_TOKENS=524288` (pool ~263k): 4,382/44.0,
+4,380/45.1, 4,130/45.9 — unchanged within noise.
+
+- **Prefill** ~4.4k tok/s and near-flat from 10k to 100k (only ~5% drop at 100k —
+  the hybrid linear-attention architecture scales well); **decode** ~45 tok/s with no
+  visible degradation up to 100k context.
+- DFlash2 average accept length ~2.2–3.2 of 8, so the decode figure includes
+  speculative gain; code/structured output may differ. Concurrency >1 not measured.
+- Server memory accounting (get_server_info), NVFP4+DFlash2: weights ~45–47 GB;
+  KV+mamba pool scales with the token cap (895k tokens ≈ 17.3 GB → 263k ≈ 5.1 GB →
+  714k ≈ 13.8 GB); graphs ~5 GB.
+
 ## Known gaps — verify before cutting over
 
 - **DFlash2 on the Spark** carries the BF16-KV-fallback caveat above (hidden-state
@@ -146,11 +172,10 @@ this unified-memory hardware) and `journalctl -u earlyoom`. If you bump
 - **Vision/multimodal**: Qwen4-35B-A3B ships `vision_config` / `preprocessor_config`, so
   the checkpoint is multimodal-capable — but the launch command sets no multimodal flags.
   Test against your vision path before relying on it.
-- **No throughput/latency numbers measured yet** on this box — the cookbook only verified
-  the DGX Spark cells as "boot and serve" (concurrency 1, ISL 8192 / OSL 1024). The
-  tok/s figures quoted on the page (e.g. NVFP4+DFlash2 320 tok/s @ c=1) are for the RTX
-  PRO 6000, **not** the Spark. Benchmark with your own workload before trusting any
-  speed claim.
+- **No numbers beyond 100k** context measured on this box (prefill at 263k+ would take
+  minutes). The cookbook only verified the DGX Spark cells as "boot and serve"
+  (concurrency 1, ISL 8192 / OSL 1024); the tok/s figures quoted on the page (e.g.
+  NVFP4+DFlash2 320 tok/s @ c=1) are for the RTX PRO 6000, **not** the Spark.
 - **No `--api-key` set**, matching the rest of this repo's posture (trusted internal
   network).
 
@@ -236,7 +261,8 @@ curl -s http://127.0.0.1:8000/v1/chat/completions \
 ```
 
 Then run a short tool-calling / reasoning probe and compare against the Qwen3.8 baseline
-before pointing any client at it.
+before pointing any client at it. For the prefill/decode throughput probe:
+`./bench.py --sizes 10000 50000 100000 --runs 2` (see "Measured on this box" above).
 
 ## Rollback
 
