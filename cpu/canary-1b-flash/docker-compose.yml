@@ -21,6 +21,20 @@ services:
     #           count: 1
     #           capabilities: [gpu]
     restart: unless-stopped
+    networks:
+      - canary_net
+
+# Pin to a subnet outside 172.16.0.0/12 (Docker's default bridge block) so
+# auto-allocation can't shadow a LAN route. Follows the host's pinned-subnet
+# scheme: nixclaw stack 172.18.60.0/24, faster-whisper 172.18.61.0/24.
+networks:
+  canary_net:
+    driver: bridge
+    ipam:
+      driver: default
+      config:
+        - subnet: 172.18.62.0/24
+          gateway: 172.18.62.1
 
 volumes:
   model-cache:
